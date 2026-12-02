@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { OpenRouterClient, OpenRouterError } from '../src/client.js';
 import { FakeOpenRouter, KEY } from './helpers.js';
 
@@ -110,5 +110,46 @@ describe('OpenRouterClient', () => {
     const err = await client.keyInfo().catch((e) => e);
     expect(err).toBeInstanceOf(OpenRouterError);
     expect(err.status).toBe(401);
+  });
+
+  describe('Retry-After', () => {
+    afterEach(() => vi.restoreAllMocks());
+    const wait = async (headers?: Record<string, string>) => {
+      const { fake, sleeps, client } = setup();
+      fake.replies = [{ status: 429, body: errBody(429, 'slow'), headers }];
+      await client.generate({});
+      return sleeps;
+    };
+    it('clamps a huge value to 30 s', async () => {
+      expect(await wait({ 'Retry-After': '86400' })).toEqual([30000]);
+    });
+    it('accepts an HTTP-date, clamped and never negative', async () => {
+      vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2030-01-01T00:00:00Z'));
+      expect(await wait({ 'Retry-After': 'Tue, 01 Jan 2030 00:00:07 GMT' })).toEqual([7000]);
+      expect(await wait({ 'Retry-After': 'Tue, 01 Jan 2030 01:00:00 GMT' })).toEqual([30000]);
+      expect(await wait({ 'Retry-After': 'Mon, 31 Dec 2029 23:00:00 GMT' })).toEqual([0]);
+    });
+    it('defaults to 1 s when missing or garbage', async () => {
+      expect(await wait()).toEqual([1000]);
+      expect(await wait({ 'Retry-After': 'soon' })).toEqual([1000]);
+    });
+  });
+
+  it('redacts the key from code and limitSource, and before truncating the message', async () => {
+    const { fake, client } = setup();
+    const msg = 'x'.repeat(290) + KEY;
+    fake.replies = [{ status: 400, body: { error: { code: KEY, message: msg, metadata: { limit_source: KEY } } } }];
+    const err = await client.generate({}).catch((e) => e);
+    expect(err.code).toBe('[redacted]');
+    expect(err.limitSource).toBe('[redacted]');
+    expect(err.message).not.toContain(KEY.slice(0, 8));
+  });
+
+  it('endpointPrices rejects unsafe model id segments before any request', async () => {
+    const { fake, client } = setup();
+    for (const id of ['a/../b', '../x', 'a/./b', 'a//b', '', 'a/']) {
+      await expect(client.endpointPrices(id)).rejects.toThrow(/invalid model id/);
+    }
+    expect(fake.calls).toHaveLength(0);
   });
 });

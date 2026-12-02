@@ -27,6 +27,17 @@ export interface ClientOpts {
 const errText = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 const isObj = (v: unknown): v is Record<string, any> => typeof v === 'object' && v !== null && !Array.isArray(v);
 
+/** Retry-After as seconds or an HTTP-date, clamped to [0, 30 s]; 1 s when absent or unparseable. */
+function retryDelayMs(h: string | null): number {
+  const MAX_MS = 30_000;
+  if (h === null || h.trim() === '') return 1000;
+  const secs = Number(h);
+  if (Number.isFinite(secs)) return secs > 0 ? Math.min(secs * 1000, MAX_MS) : 1000;
+  const at = Date.parse(h);
+  if (Number.isNaN(at)) return 1000;
+  return Math.min(Math.max(at - Date.now(), 0), MAX_MS);
+}
+
 export class OpenRouterClient {
   private readonly key: string;
   private readonly fetchFn: typeof fetch;
@@ -72,16 +83,15 @@ export class OpenRouterClient {
         const j: unknown = await res.json();
         const e = isObj(j) && isObj(j.error) ? j.error : undefined;
         if (e) {
-          if (e.code !== undefined && e.code !== null) code = String(e.code);
-          if (typeof e.message === 'string') message = e.message.slice(0, 300);
-          if (isObj(e.metadata) && typeof e.metadata.limit_source === 'string') limitSource = e.metadata.limit_source;
+          if (e.code !== undefined && e.code !== null) code = this.redact(String(e.code));
+          if (typeof e.message === 'string') message = this.redact(e.message).slice(0, 300); // redact first: a key straddling the cut must not leak
+          if (isObj(e.metadata) && typeof e.metadata.limit_source === 'string') limitSource = this.redact(e.metadata.limit_source);
         }
       } catch { /* body not JSON, or reading it timed out */ }
 
       const retryable = res.status === 429 || (res.status === 402 && limitSource === IN_FLIGHT);
       if (retryable && attempt < MAX_RETRIES) {
-        const ra = Number(res.headers.get('Retry-After'));
-        await this.sleep((Number.isFinite(ra) && ra > 0 ? ra : 1) * 1000);
+        await this.sleep(retryDelayMs(res.headers.get('Retry-After')));
         continue;
       }
       throw new OpenRouterError(
@@ -121,7 +131,9 @@ export class OpenRouterClient {
 
   /** All endpoints' pricing entries, flattened. */
   async endpointPrices(modelId: string): Promise<PriceEntry[]> {
-    const path = modelId.split('/').map(encodeURIComponent).join('/');
+    const segs = modelId.split('/');
+    if (segs.some((x) => x === '' || x === '.' || x === '..')) throw new Error(`invalid model id: ${this.redact(modelId)}`);
+    const path = segs.map(encodeURIComponent).join('/');
     const j = await this.request('GET', `/images/models/${path}/endpoints`);
     const out: PriceEntry[] = [];
     for (const e of Array.isArray(j?.endpoints) ? j.endpoints : []) {
