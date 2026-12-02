@@ -34,7 +34,7 @@ Design: [docs/specs/2026-12-02-image-generation-design.md](docs/specs/2026-12-02
    ```
 2. **Install.** In the machine's bot DM:
    ```text
-   install image-generation v0.1.0
+   install image-generation v0.1.1
    ```
    Check the summary (no egress, the two actions, secret `OPENROUTER_API_KEY`), then confirm. The machine restarts.
 3. **Pick a model.** In the bot DM, each command shows a diff to confirm. Public model ids are at `GET https://openrouter.ai/api/v1/images/models` (no key needed). Pick one OpenRouter prices per image, for example:
