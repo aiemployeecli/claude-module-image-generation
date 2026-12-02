@@ -121,6 +121,38 @@ describe('generate', () => {
     const r = await gen(mk(), { n: 2 });
     expect(r.files).toHaveLength(1);
     expect(r.cost_usd).toBeCloseTo(0.04);
+    const ctx2 = mk();
+    await gen(ctx2, { n: 2 });
+    const rows = ctx2.db.all(`SELECT images, cost_usd, estimated FROM ${ctx2.db.table('ledger')}`) as any[];
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ images: 1, estimated: 1 });
+    expect(rows[0].cost_usd).toBeCloseTo(0.04);
+  });
+
+  it('counts billed spend when saving fails', async () => {
+    fake.generateBody = { data: [{ b64_json: Buffer.from('not an image at all').toString('base64') }], usage: { cost: 0.04 } };
+    const ctx = mk();
+    const err = await gen(ctx).catch((e) => e);
+    expect(String(err.message)).toMatch(/counted against today's limit/);
+    const spent = ctx.db.get(`SELECT SUM(cost_usd) AS s FROM ${ctx.db.table('ledger')}`) as any;
+    expect(spent.s).toBeCloseTo(0.04);
+    expect(ctx.db.get(`SELECT images, estimated FROM ${ctx.db.table('ledger')}`)).toMatchObject({ images: 0, estimated: 0 });
+    const { Ledger } = await import('../src/ledger.js');
+    expect(new Ledger(ctx.db, () => NOW).lastPerImage('g/img')).toBeNull();
+  });
+
+  it('counts the estimate when saving fails and cost is missing', async () => {
+    fake.generateBody = { data: [{ b64_json: Buffer.from('not an image at all').toString('base64') }] };
+    const ctx = mk();
+    await gen(ctx).catch(() => {});
+    expect(ctx.db.get(`SELECT cost_usd, estimated FROM ${ctx.db.table('ledger')}`)).toMatchObject({ cost_usd: 0.04, estimated: 1 });
+  });
+
+  it('records a positive reported cost when zero images come back', async () => {
+    fake.generateBody = { data: [], usage: { cost: 0.02 } };
+    const ctx = mk();
+    await expect(gen(ctx)).rejects.toThrow(/its reported cost of \$0\.02 was counted against today's limit/);
+    expect(ctx.db.get(`SELECT images, cost_usd, estimated FROM ${ctx.db.table('ledger')}`)).toMatchObject({ images: 0, cost_usd: 0.02, estimated: 0 });
   });
 
   it('treats zero images as a failure and records nothing', async () => {

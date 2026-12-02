@@ -21,7 +21,7 @@ export interface ActionDeps {
   now: () => number;
   log: ModuleLog;
   /** True when OPENROUTER_API_KEY is present. */
-  hasKey?: boolean;
+  hasKey: boolean;
 }
 
 interface GenerateInput {
@@ -42,7 +42,7 @@ const PLAIN_TYPE = /^image\/(png|jpeg|webp)$/;
 
 export function buildActions(z: typeof Z, deps: ActionDeps): ActionDef[] {
   const { config, client, ledger, pricing, tmpDir, now, log } = deps;
-  const hasKey = deps.hasKey ?? true;
+  const hasKey = deps.hasKey;
 
   const generate: ActionDef<GenerateInput> = {
     name: 'image-generation.generate',
@@ -115,7 +115,13 @@ export function buildActions(z: typeof Z, deps: ActionDeps): ActionDef[] {
         }
         throw new Error(msg);
       }
-      if (result.data.length === 0) throw new Error('OpenRouter returned no image; nothing was charged to the daily limit');
+      if (result.data.length === 0) {
+        if (result.cost !== null && result.cost > 0) {
+          ledger.record({ jobId: ctx.job.id, model, images: 0, costUsd: result.cost, estimated: false });
+          throw new Error(`OpenRouter returned no image; its reported cost of ${usd(result.cost)} was counted against today's limit`);
+        }
+        throw new Error('OpenRouter returned no image; nothing was charged to the daily limit');
+      }
 
       const items: ImageItem[] = result.data.map((d) => ({
         ...(d.b64_json !== undefined ? { b64_json: d.b64_json } : {}),
@@ -125,13 +131,19 @@ export function buildActions(z: typeof Z, deps: ActionDeps): ActionDef[] {
       try {
         saved = await saveImages(items, { ...(input.name ? { name: input.name } : {}), tmpDir });
       } catch (e) {
-        throw new Error(client.redact(e instanceof Error ? e.message : String(e)));
+        // OpenRouter already billed for these images, so the spend still counts.
+        const estimatedSave = result.cost === null;
+        const billed = result.cost ?? estimate * result.data.length;
+        ledger.record({ jobId: ctx.job.id, model, images: 0, costUsd: billed, estimated: estimatedSave });
+        throw new Error(
+          client.redact(`${e instanceof Error ? e.message : String(e)} The images couldn't be used; their cost (${usd(billed)}${estimatedSave ? ', estimated' : ''}) was counted against today's limit.`),
+        );
       }
 
       const estimated = result.cost === null;
       const cost = result.cost ?? estimate * saved.files.length;
       ledger.record({ jobId: ctx.job.id, model, images: saved.files.length, costUsd: cost, estimated });
-      ctx.log(`generated ${saved.files.length} image(s) with ${model} for ${usd(cost)}${estimated ? ' (estimated)' : ''}: ${input.prompt.slice(0, 200)}`);
+      ctx.log(client.redact(`generated ${saved.files.length} image(s) with ${model} for ${usd(cost)}${estimated ? ' (estimated)' : ''}: ${input.prompt.slice(0, 200)}`));
       return {
         files: saved.files,
         model,
