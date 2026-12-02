@@ -27,14 +27,23 @@ export class Pricing {
     return hit.value.filter((p) => p.unit === 'image' && p.billable === 'output_image');
   }
 
-  /** Highest per-image output price (preferring the resolution's variant when present), or null. */
-  async perImage(model: string, resolution?: string): Promise<number | null> {
+  /**
+   * Highest per-image output price (preferring the resolution's variant when present). `usd` is null when none is
+   * listed; `failed` tells a failed lookup (network, 5xx, timeout) apart from a successful one with no per-image entry.
+   */
+  async lookup(model: string, resolution?: string): Promise<{ usd: number | null; failed: boolean }> {
     const imgs = await this.imageEntries(model);
-    if (!imgs || imgs.length === 0) return null;
+    if (!imgs) return { usd: null, failed: true };
+    if (imgs.length === 0) return { usd: null, failed: false };
     const want = resolution?.toLowerCase();
     const matching = want ? imgs.filter((p) => p.variant?.toLowerCase() === want) : [];
     const pool = matching.length > 0 ? matching : imgs;
-    return Math.max(...pool.map((p) => p.cost_usd));
+    return { usd: Math.max(...pool.map((p) => p.cost_usd)), failed: false };
+  }
+
+  /** Highest per-image output price (preferring the resolution's variant when present), or null. */
+  async perImage(model: string, resolution?: string): Promise<number | null> {
+    return (await this.lookup(model, resolution)).usd;
   }
 
   /** Per-variant per-image prices (highest per variant), empty when OpenRouter lists no variants. */

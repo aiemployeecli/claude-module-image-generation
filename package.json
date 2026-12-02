@@ -1,6 +1,6 @@
 {
   "name": "claude-module-image-generation",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
   "description": "CAIO module: generate images through OpenRouter for an AI employee, within CAIO-set models and a daily spending limit.",

@@ -1,9 +1,15 @@
 import { mkdtempSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { setup } from '../src/index.js';
 import { FakeOpenRouter, call, actionCtx, makeCtx, memDb, KEY, type TestCtx } from './helpers.js';
+
+const saveHold = vi.hoisted(() => ({ gate: null as Promise<void> | null }));
+vi.mock('../src/output.js', async (orig) => {
+  const real = await orig<typeof import('../src/output.js')>();
+  return { ...real, saveImages: async (...a: Parameters<typeof real.saveImages>) => { if (saveHold.gate) await saveHold.gate; return real.saveImages(...a); } };
+});
 
 const NOW = Date.UTC(2026, 11, 2, 12, 0, 0);
 const price = (cost_usd: number, variant?: string) => [{ billable: 'output_image', unit: 'image', cost_usd, ...(variant ? { variant } : {}) }];
@@ -261,6 +267,27 @@ describe('generate', () => {
     fake.onImages = undefined;
     fake.generateBody = { data: [{ b64_json: png() }], usage: { cost: 0.04 } };
     await expect(gen(ctx)).resolves.toBeDefined(); // 0.04 spent + 0.04 <= 0.1: the hold was released
+  });
+
+  it('keeps the hold until the cost is recorded, even while the images are being saved', async () => {
+    let release!: () => void;
+    saveHold.gate = new Promise<void>((r) => { release = r; });
+    try {
+      fake.generateBody = { data: [{ b64_json: png() }], usage: { cost: 0.04 } };
+      const ctx = mk({ daily_limit_usd: 0.1 });
+      const first = gen(ctx);
+      await new Promise((r) => setTimeout(r, 20)); // the paid call has settled; saving is held
+      expect(apiCalls()).toHaveLength(1);
+      expect(ledgerRows(ctx)).toEqual([]);
+      const second = gen(ctx, { n: 2 }).then(() => 'generated', (e: Error) => e.message);
+      const outcome = await Promise.race([second, new Promise((r) => setTimeout(() => r('still running (not refused)'), 100))]);
+      expect(outcome).toMatch(/plus \$0\.04 in calls still running/);
+      release();
+      await expect(first).resolves.toMatchObject({ cost_usd: 0.04 });
+    } finally {
+      release();
+      saveHold.gate = null;
+    }
   });
 
   it('releases the reservation when the call fails', async () => {

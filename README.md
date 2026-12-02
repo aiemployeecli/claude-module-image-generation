@@ -18,10 +18,11 @@ Design: [docs/specs/2026-12-02-image-generation-design.md](docs/specs/2026-12-02
 
 - **OpenRouter.** Images come from OpenRouter's image API. One key covers many models.
 - **Models come from config.** `model` is the default. `allowed_models` lists extra ids she may pick per call. She can't use any other model.
-- **`list_models`** shows her the permitted models, what each supports (aspect ratios, resolutions, formats) and the price per image. `price_per_image_usd_max` is an upper bound (the highest price across resolutions); when OpenRouter lists a price per resolution, `prices` gives each one. `price_source` says where the figure came from: `openrouter`, `last_cost`, `config` or `null`.
+- **`list_models`** shows her the permitted models, what each supports (aspect ratios, resolutions, formats) and the price per image. `price_per_image_usd_max` is the highest price OpenRouter lists across resolutions when `price_source` is `openrouter`; for `last_cost` and `config` it is the last real cost or your configured estimate, not a strict maximum. When OpenRouter lists a price per resolution, `prices` gives each one. `price_source` says where the figure came from: `openrouter`, `last_cost`, `config` or `null`.
 - **Price check first.** Before each call the module needs a per-image price, in this order: OpenRouter's per-image price, the last real cost seen for that model, then your configured estimate (`price_estimates_usd`). With none of these it refuses, and the error gives the config command to set an estimate.
 - **Daily limit.** Spend is counted per UTC day, from the cost OpenRouter reports for each call. A call that would pass `daily_limit_usd` is refused; calls still running count with their estimate. A limit of `0` turns generation off. The limit resets at 00:00 UTC.
 - **Billed but unusable still counts.** If OpenRouter bills a call but no image comes back, or the images can't be saved, the cost still counts against the limit. If the answer can't be read at all (a successful response with a broken or stalled body, or a timeout after the request was sent), OpenRouter may still have billed it, so the estimate is counted and marked as estimated. A call that fails before reaching OpenRouter, or that OpenRouter rejects, costs nothing.
+- **Which method she uses.** Her instructions tell her to generate only what generators are good at (photos, illustrations, hero art, backgrounds, textures), to author charts, diagrams and anything with real numbers or labels as HTML/SVG rendered to PNG, to draw simple icons and badges as SVG, and to composite logos, text and several images with a script. Logos are real files, never generated: she looks in the repo and request attachments first, then asks the requester to attach one or let her fetch it from the organisation's own website, and shows it before it is published.
 - **Output folder.** Each call saves its images in a new folder in the system temp dir (`image-generation-XXXX`). The result lists the file paths. She copies the file into her repo, or into her outbox. Folders older than 24 hours are deleted, but only real folders (not symlinks) owned by the module's own user.
 - **Slack.** The module doesn't post. She copies the image into her outbox and posts it with core's `slack.post_file`. This needs a core that has `slack.post_file`.
 
@@ -80,7 +81,7 @@ OpenRouter lists some image models, such as `google/gemini-3.1-flash-image` and 
 
 ## Health messages
 
-The health check is cached for 5 minutes. Its calls to OpenRouter time out after 10 seconds and aren't retried. It reports the first of these that applies:
+The health check is cached for 5 minutes. Its calls to OpenRouter time out after 10 seconds and aren't retried, and per-model price lookups run in parallel. It reports the first of these that applies:
 
 - `OPENROUTER_API_KEY is not set: fly secrets set OPENROUTER_API_KEY=... -a <app>`
 - `no model configured: config image-generation model "<id>"`
@@ -90,6 +91,8 @@ The health check is cached for 5 minutes. Its calls to OpenRouter time out after
 - `OpenRouter image model listing unavailable (<reason>)`: the key check passed but the model list failed, in two health checks in a row
 - `model not offered by OpenRouter's image API: <ids>` (a configured `model` or `allowed_models` id is not in the list)
 - `no price known for <ids>: generate will refuse until you set config image-generation price_estimates_usd ...`
+- `OpenRouter's price lookup is temporarily unavailable for <ids> ...`: the price lookup failed (network, 5xx, timeout) for models with no earlier cost or configured estimate; retried at the next health check
+- `OpenRouter health check timed out after 20 s`: the whole probe has a 20 s deadline, and simultaneous health calls share one probe
 - `daily limit reached ($X of $Y today)`
 
 ## Develop
