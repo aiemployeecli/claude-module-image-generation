@@ -52,3 +52,39 @@ export async function call(ctx: TestCtx, name: string, input: unknown, actx = ac
   if (!def) throw new Error(`no action ${name}`);
   return def.handler(def.input.parse(input), actx);
 }
+
+export interface FakeCall { url: string; method: string; headers: Record<string, string>; body: any }
+export interface FakeReply { status: number; body?: unknown; headers?: Record<string, string> }
+
+/** A fake OpenRouter: pass `.fetch` to the client. `replies` is consumed one per request, then the defaults apply. */
+export class FakeOpenRouter {
+  calls: FakeCall[] = [];
+  models: { id: string; name?: string; supported_parameters?: Record<string, unknown> }[] = [];
+  prices: Record<string, unknown[]> = {};
+  generateBody: unknown = { created: 1, data: [{ b64_json: 'AAAA', media_type: 'image/png' }], usage: { cost: 0.04 } };
+  replies: FakeReply[] = [];
+
+  fetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const url = String(input);
+    const headers: Record<string, string> = {};
+    for (const [k, v] of Object.entries((init?.headers ?? {}) as Record<string, string>)) headers[k.toLowerCase()] = v;
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
+    this.calls.push({ url, method: init?.method ?? 'GET', headers, body });
+    const next = this.replies.shift();
+    if (next) return reply(next);
+    const path = url.replace('https://openrouter.ai/api/v1', '');
+    if (path === '/images') return reply({ status: 200, body: this.generateBody });
+    if (path === '/images/models') return reply({ status: 200, body: { data: this.models } });
+    if (path === '/key') return reply({ status: 200, body: { data: { label: 'k' } } });
+    const m = /^\/images\/models\/(.+)\/endpoints$/.exec(path);
+    if (m) {
+      const id = m[1]!.split('/').map(decodeURIComponent).join('/');
+      return reply({ status: 200, body: { id, endpoints: [{ provider_name: 'P', pricing: this.prices[id] ?? [] }] } });
+    }
+    return reply({ status: 404, body: { error: { code: 404, message: 'not found' } } });
+  };
+}
+
+function reply(r: FakeReply): Response {
+  return new Response(JSON.stringify(r.body ?? {}), { status: r.status, headers: { 'content-type': 'application/json', ...(r.headers ?? {}) } });
+}
