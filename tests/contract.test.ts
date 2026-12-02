@@ -61,7 +61,10 @@ describe.skipIf(!hasCore)('contract with claude-core', () => {
     expect(validateModuleConfig(m, {
       model: 'acme/img-1', allowed_models: ['acme/img-2'], daily_limit_usd: 2.5, max_images_per_call: 4,
       prompt_guide: 'Acme/plugins:image-guide', allow_data_collection: true,
+      price_estimates_usd: [{ model: 'acme/img-2', usd_per_image: 0.04 }],
     })).toBeNull();
+    expect(validateModuleConfig(m, { price_estimates_usd: [{ model: 'acme/img-2' }] })).not.toBeNull();
+    expect(validateModuleConfig(m, { price_estimates_usd: { 'acme/img-2': 0.04 } })).not.toBeNull();
     expect(m.egress).toEqual([]);
     const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
     expect(m.version).toBe(pkg.version);

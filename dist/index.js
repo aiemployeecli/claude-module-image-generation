@@ -19,6 +19,11 @@ var OpenRouterError = class extends Error {
   status;
   code;
   limitSource;
+  /**
+   * True when OpenRouter may have billed the request even though no usable response came back:
+   * a 2xx whose body couldn't be read or parsed, or a timeout/abort after the request was sent.
+   */
+  maybeBilled = false;
 };
 var errText = (e) => e instanceof Error ? e.message : String(e);
 var isObj = (v) => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -36,8 +41,10 @@ var OpenRouterClient = class {
   fetchFn;
   sleep;
   timeoutMs;
+  maxRetries;
   constructor(o) {
     this.key = o.key;
+    this.maxRetries = o.maxRetries ?? MAX_RETRIES;
     this.fetchFn = o.fetch ?? globalThis.fetch;
     this.sleep = o.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
     this.timeoutMs = o.timeoutMs ?? REQUEST_TIMEOUT_MS;
@@ -48,10 +55,13 @@ var OpenRouterClient = class {
   }
   async request(method, path, body) {
     for (let attempt = 0; ; attempt++) {
-      const fail = (err) => {
+      const fail = (err, afterSend) => {
         const name = err?.name;
-        const why = name === "TimeoutError" || name === "AbortError" ? `timed out after ${this.timeoutMs}ms` : errText(err);
-        throw new OpenRouterError(this.redact(`openrouter ${method} ${path}: ${why}`), 0);
+        const timedOut = name === "TimeoutError" || name === "AbortError";
+        const why = timedOut ? `timed out after ${this.timeoutMs}ms` : errText(err);
+        const e = new OpenRouterError(this.redact(`openrouter ${method} ${path}: ${why}${afterSend && !timedOut ? " (unreadable response body)" : ""}`), 0);
+        e.maybeBilled = afterSend || timedOut;
+        throw e;
       };
       let res;
       try {
@@ -63,9 +73,9 @@ var OpenRouterClient = class {
           // also bounds reading the body
         });
       } catch (err) {
-        return fail(err);
+        return fail(err, false);
       }
-      if (res.ok) return res.json().catch(fail);
+      if (res.ok) return res.json().catch((err) => fail(err, true));
       let code;
       let message = "";
       let limitSource;
@@ -80,7 +90,7 @@ var OpenRouterClient = class {
       } catch {
       }
       const retryable = res.status === 429 || res.status === 402 && limitSource === IN_FLIGHT;
-      if (retryable && attempt < MAX_RETRIES) {
+      if (retryable && attempt < this.maxRetries) {
         await this.sleep(retryDelayMs(res.headers.get("Retry-After")));
         continue;
       }
@@ -99,7 +109,7 @@ var OpenRouterClient = class {
       ...typeof d.media_type === "string" ? { media_type: d.media_type } : {}
     })) : [];
     const cost = j?.usage?.cost;
-    return { data, cost: typeof cost === "number" && Number.isFinite(cost) ? cost : null };
+    return { data, cost: typeof cost === "number" && Number.isFinite(cost) && cost >= 0 ? cost : null };
   }
   async listModels() {
     const j = await this.request("GET", "/images/models");
@@ -155,13 +165,23 @@ function parseConfig(raw) {
   const dailyLimitUsd = typeof limit === "number" && Number.isFinite(limit) && limit >= 0 ? limit : 5;
   const n = raw.max_images_per_call;
   const maxImagesPerCall = typeof n === "number" && Number.isFinite(n) ? Math.min(4, Math.max(1, Math.trunc(n))) : 2;
+  const priceEstimates = /* @__PURE__ */ new Map();
+  if (Array.isArray(raw.price_estimates_usd)) {
+    for (const e of raw.price_estimates_usd) {
+      if (typeof e !== "object" || e === null) continue;
+      const id = str(e.model);
+      const usd2 = e.usd_per_image;
+      if (id && typeof usd2 === "number" && Number.isFinite(usd2) && usd2 > 0) priceEstimates.set(id, usd2);
+    }
+  }
   return {
     model,
     allowedModels,
     dailyLimitUsd,
     maxImagesPerCall,
     promptGuide: str(raw.prompt_guide),
-    allowDataCollection: raw.allow_data_collection === true
+    allowDataCollection: raw.allow_data_collection === true,
+    priceEstimates
   };
 }
 function permittedModels(c) {
@@ -174,6 +194,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 var MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 var PREFIX = "image-generation-";
+var created = /* @__PURE__ */ new Set();
 var EXT = { png: "png", jpeg: "jpg", webp: "webp" };
 function sniff(buf) {
   if (buf.length >= 8 && buf.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) return "png";
@@ -226,13 +247,15 @@ async function saveImages(items, o) {
       await chmod(path, 420);
       files.push({ path, media_type: `image/${fmt}`, bytes: buf.length });
     }
+    created.add(dir);
     return { dir, files };
   } catch (e) {
     await rm(dir, { recursive: true, force: true });
     throw e;
   }
 }
-async function cleanOldOutputs(tmpDir, maxAgeMs, now = Date.now()) {
+async function cleanOldOutputs(tmpDir, maxAgeMs, now = Date.now(), o = {}) {
+  const uid = o.uid !== void 0 ? o.uid : process.getuid?.() ?? null;
   let names;
   try {
     names = await readdir(tmpDir);
@@ -245,8 +268,11 @@ async function cleanOldOutputs(tmpDir, maxAgeMs, now = Date.now()) {
     const p = join(tmpDir, n);
     try {
       const st = await lstat(p);
-      if (!st.isDirectory() || now - st.mtimeMs <= maxAgeMs) continue;
+      if (!st.isDirectory() || st.isSymbolicLink()) continue;
+      if (uid !== null ? st.uid !== uid : !created.has(p)) continue;
+      if (now - st.mtimeMs <= maxAgeMs) continue;
       await rm(p, { recursive: true, force: true });
+      created.delete(p);
       removed++;
     } catch {
     }
@@ -255,6 +281,19 @@ async function cleanOldOutputs(tmpDir, maxAgeMs, now = Date.now()) {
 }
 
 // src/actions.ts
+async function estimatePerImage(d, model, resolution) {
+  const listed = await d.pricing.perImage(model, resolution);
+  if (listed !== null) return { usd: listed, source: "openrouter" };
+  const last = d.ledger.lastPerImage(model);
+  if (last !== null) return { usd: last, source: "last_cost" };
+  const conf = d.config.priceEstimates.get(model);
+  if (conf !== void 0) return { usd: conf, source: "config" };
+  return null;
+}
+function setEstimateCommand(config, model) {
+  const keep = [...config.priceEstimates].filter(([m]) => m !== model).map(([m, usd2]) => JSON.stringify({ model: m, usd_per_image: usd2 }));
+  return `config image-generation price_estimates_usd [${[...keep, `{"model":${JSON.stringify(model)},"usd_per_image":<USD per image>}`].join(",")}]`;
+}
 var JOB_TYPES = ["task", "event"];
 var DAY_MS = 864e5;
 var ASPECTS = ["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3", "4:5", "5:4", "21:9", "9:21", "1:2", "2:1", "auto"];
@@ -265,6 +304,7 @@ var PLAIN_TYPE = /^image\/(png|jpeg|webp)$/;
 function buildActions(z, deps) {
   const { config, client, ledger, pricing, tmpDir, now, log } = deps;
   const hasKey = deps.hasKey;
+  let reserved = 0;
   const generate = {
     name: "image-generation.generate",
     description: "Generate one or more images from a text prompt through OpenRouter. Saves each image as a file in a fresh folder and returns the absolute paths (copy them where you need them right away), the model, the cost and today's spend against the daily limit. Each image costs money. Do not put personal data or confidential details in the prompt.",
@@ -295,12 +335,17 @@ function buildActions(z, deps) {
       }
       if (config.dailyLimitUsd === 0) throw new Error("image generation is turned off (daily limit is 0)");
       await cleanOldOutputs(tmpDir, DAY_MS, now());
-      const estimate = await pricing.perImage(model, input.resolution) ?? ledger.lastPerImage(model);
-      if (estimate === null) throw new Error(`no per-image price is known for ${model}, so the daily limit can't be checked; generation is refused`);
-      const spent = ledger.spentToday();
-      if (round6(spent + estimate * n) > round6(config.dailyLimitUsd)) {
+      const est = await estimatePerImage({ pricing, ledger, config }, model, input.resolution);
+      if (est === null) {
         throw new Error(
-          `daily limit would be exceeded: ${usd(spent)} spent today, limit ${usd(config.dailyLimitUsd)}, this request is estimated at ${usd(estimate * n)}; the limit resets at 00:00 UTC`
+          `no price is known for ${client.redact(model)} (OpenRouter lists no per-image price and there is no earlier cost or configured estimate), so the daily limit can't be checked; generation is refused. Ask your team to set an estimate: ${client.redact(setEstimateCommand(config, model))}`
+        );
+      }
+      const estimate = est.usd;
+      const spent = ledger.spentToday();
+      if (round6(spent + reserved + estimate * n) > round6(config.dailyLimitUsd)) {
+        throw new Error(
+          `daily limit would be exceeded: ${usd(spent)} spent today${reserved > 0 ? ` (plus ${usd(reserved)} in calls still running)` : ""}, limit ${usd(config.dailyLimitUsd)}, this request is estimated at ${usd(estimate * n)}; the limit resets at 00:00 UTC`
         );
       }
       const body = {
@@ -315,15 +360,26 @@ function buildActions(z, deps) {
         ...input.quality ? { quality: input.quality } : {},
         ...config.allowDataCollection ? {} : { provider: { data_collection: "deny" } }
       };
+      const hold = estimate * n;
+      reserved += hold;
       let result;
       try {
+        if (!ctx.isLive()) throw new Error("this job is no longer live, so no image was generated and nothing was charged");
         result = await client.generate(body);
       } catch (e) {
         const msg = client.redact(e instanceof Error ? e.message : String(e));
+        if (e instanceof OpenRouterError && e.maybeBilled) {
+          ledger.record({ jobId: ctx.job.id, model, images: 0, costUsd: hold, estimated: true });
+          throw new Error(
+            client.redact(`${msg}. OpenRouter may have billed this request, so an estimated cost of ${usd(hold)} was counted against today's limit.`)
+          );
+        }
         if (e instanceof OpenRouterError && e.status >= 400 && e.status < 500 && !config.allowDataCollection && /no (allowed |qualifying |available )?(provider|endpoint)|data[ _-]?(policy|collection)/i.test(msg)) {
           throw new Error(`${msg}; no provider qualifies while data collection is denied: set config image-generation allow_data_collection true or choose another model`);
         }
         throw new Error(msg);
+      } finally {
+        reserved = Math.max(0, reserved - hold);
       }
       if (result.data.length === 0) {
         if (result.cost !== null && result.cost > 0) {
@@ -363,7 +419,7 @@ function buildActions(z, deps) {
   };
   const listModels = {
     name: "image-generation.list_models",
-    description: "List the image models you may use (the default first) with what each supports and its price per image, plus today's spend and the daily limit. Also returns prompt_guide: where the team keeps prompt-writing guidance, if any.",
+    description: "List the image models you may use (the default first) with what each supports and its price per image (price_per_image_usd_max is an upper bound; prices, when present, gives the price per resolution variant), plus today's spend and the daily limit. Also returns prompt_guide: where the team keeps prompt-writing guidance, if any.",
     input: z.object({}),
     jobTypes: JOB_TYPES,
     async handler() {
@@ -377,12 +433,16 @@ function buildActions(z, deps) {
       const models = [];
       for (const id of permittedModels(config)) {
         const info = listing?.find((m) => m.id === id);
-        const price = await pricing.perImage(id) ?? ledger.lastPerImage(id);
+        const est = await estimatePerImage({ pricing, ledger, config }, id);
+        const variants = est?.source === "openrouter" ? await pricing.variants(id) : [];
         models.push({
           id,
           default: id === config.model,
           ...info ? { supported_parameters: info.supported_parameters } : {},
-          price_per_image_usd: price
+          // An upper bound: the highest listed price across resolutions (or the last cost / configured estimate).
+          price_per_image_usd_max: est?.usd ?? null,
+          price_source: est?.source ?? null,
+          ...variants.length > 0 ? { prices: variants } : {}
         });
       }
       return {
@@ -443,8 +503,8 @@ var Pricing = class {
   client;
   now;
   cache = /* @__PURE__ */ new Map();
-  /** Highest per-image output price (preferring the resolution's variant when present), or null. */
-  async perImage(model, resolution) {
+  /** The model's per-image output price entries, or null when the lookup fails (failures are not cached). */
+  async imageEntries(model) {
     let hit = this.cache.get(model);
     if (!hit || this.now() - hit.at >= TTL_MS) {
       try {
@@ -454,56 +514,107 @@ var Pricing = class {
         return null;
       }
     }
-    const imgs = (hit.value ?? []).filter((p) => p.unit === "image" && p.billable === "output_image");
-    if (imgs.length === 0) return null;
+    return hit.value.filter((p) => p.unit === "image" && p.billable === "output_image");
+  }
+  /** Highest per-image output price (preferring the resolution's variant when present), or null. */
+  async perImage(model, resolution) {
+    const imgs = await this.imageEntries(model);
+    if (!imgs || imgs.length === 0) return null;
     const want = resolution?.toLowerCase();
     const matching = want ? imgs.filter((p) => p.variant?.toLowerCase() === want) : [];
     const pool = matching.length > 0 ? matching : imgs;
     return Math.max(...pool.map((p) => p.cost_usd));
   }
+  /** Per-variant per-image prices (highest per variant), empty when OpenRouter lists no variants. */
+  async variants(model) {
+    const best = /* @__PURE__ */ new Map();
+    for (const p of await this.imageEntries(model) ?? []) {
+      if (p.variant === void 0) continue;
+      best.set(p.variant, Math.max(best.get(p.variant) ?? 0, p.cost_usd));
+    }
+    return [...best].map(([variant, usd2]) => ({ variant, usd: usd2 }));
+  }
 };
 
 // src/index.ts
 var HEALTH_TTL_MS = 5 * 6e4;
+var PROBE_TIMEOUT_MS = 1e4;
 var DAY_MS3 = 864e5;
 function setup(ctx, seams = {}) {
   const now = seams.now ?? Date.now;
   const tmpDir = seams.tmpDir ?? tmpdir2();
-  const key = ctx.secrets.OPENROUTER_API_KEY ?? "";
+  const key = (ctx.secrets.OPENROUTER_API_KEY ?? "").trim();
   const config = parseConfig(ctx.config ?? {});
   const client = new OpenRouterClient({
     key,
     ...seams.fetch ? { fetch: seams.fetch } : {},
-    ...seams.sleep ? { sleep: seams.sleep } : {}
+    ...seams.sleep ? { sleep: seams.sleep } : {},
+    ...seams.timeoutMs ? { timeoutMs: seams.timeoutMs } : {}
+  });
+  const probeClient = new OpenRouterClient({
+    key,
+    timeoutMs: PROBE_TIMEOUT_MS,
+    maxRetries: 0,
+    ...seams.fetch ? { fetch: seams.fetch } : {}
   });
   const ledger = new Ledger(ctx.db, now);
   const pricing = new Pricing(client, now);
+  const probePricing = new Pricing(probeClient, now);
   for (const def of buildActions(ctx.z, { config, client, ledger, pricing, tmpDir, now, log: ctx.log, hasKey: !!key })) ctx.action(def);
   void cleanOldOutputs(tmpDir, DAY_MS3, now()).catch(() => {
   });
+  const isAuth = (e) => e instanceof OpenRouterError && (e.status === 401 || e.status === 403);
+  const reason = (e) => {
+    if (e instanceof OpenRouterError && e.status > 0) return `HTTP ${e.status}`;
+    const m = e instanceof Error ? e.message : String(e);
+    return probeClient.redact(m.replace(/^openrouter \S+ \S+: /, "")).slice(0, 200);
+  };
+  let failStreak = 0;
+  const failed = (msg) => ++failStreak >= 2 ? msg : null;
   let cached = null;
   async function probe() {
     try {
-      await client.keyInfo();
+      await probeClient.keyInfo();
     } catch (e) {
-      if (e instanceof OpenRouterError && (e.status === 401 || e.status === 403)) return "OpenRouter rejected OPENROUTER_API_KEY";
+      if (isAuth(e)) {
+        failStreak = 0;
+        return "OpenRouter rejected OPENROUTER_API_KEY";
+      }
+      return failed(`OpenRouter is unreachable (${reason(e)})`);
     }
+    let offered;
     try {
-      const offered = new Set((await client.listModels()).map((m) => m.id));
-      const missing = permittedModels(config).filter((id) => !offered.has(id));
-      if (missing.length) return `model not offered by OpenRouter's image API: ${missing.map((m) => client.redact(m)).join(", ")}`;
+      offered = new Set((await probeClient.listModels()).map((m) => m.id));
     } catch (e) {
-      if (e instanceof OpenRouterError && (e.status === 401 || e.status === 403)) return "OpenRouter rejected OPENROUTER_API_KEY";
+      if (isAuth(e)) {
+        failStreak = 0;
+        return "OpenRouter rejected OPENROUTER_API_KEY";
+      }
+      return failed(`OpenRouter image model listing unavailable (${reason(e)})`);
+    }
+    failStreak = 0;
+    const permitted = permittedModels(config);
+    const missing = permitted.filter((id) => !offered.has(id));
+    if (missing.length) return `model not offered by OpenRouter's image API: ${missing.map((m) => client.redact(m)).join(", ")}`;
+    const unpriced = [];
+    for (const id of permitted) {
+      if (await estimatePerImage({ pricing: probePricing, ledger, config }, id) === null) unpriced.push(id);
+    }
+    if (unpriced.length) {
+      return client.redact(
+        `no price known for ${unpriced.join(", ")}: generate will refuse until you set config image-generation price_estimates_usd [${unpriced.map((id) => `{"model":${JSON.stringify(id)},"usd_per_image":<USD>}`).join(",")}] (keep any estimates already set)`
+      );
     }
     return null;
   }
   async function health() {
     if (!key) return "OPENROUTER_API_KEY is not set: fly secrets set OPENROUTER_API_KEY=... -a <app>";
     if (!config.model) return 'no model configured: config image-generation model "<id>"';
+    if (config.dailyLimitUsd === 0) return "image generation is turned off (daily_limit_usd is 0)";
     if (!cached || now() - cached.at >= HEALTH_TTL_MS) cached = { at: now(), value: await probe() };
     if (cached.value) return cached.value;
     const spent = Math.round(ledger.spentToday() * 1e6) / 1e6;
-    if (config.dailyLimitUsd > 0 && spent >= config.dailyLimitUsd) {
+    if (spent >= config.dailyLimitUsd) {
       return `daily limit reached ($${spent.toFixed(2)} of $${config.dailyLimitUsd.toFixed(2)} today)`;
     }
     return null;

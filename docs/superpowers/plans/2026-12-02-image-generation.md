@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- Repo: `claude-module-image-generation` (new git repo, public later as `aiemployeecli/claude-module-image-generation`). Work on branch `build`, never push.
+- Repo: `claude-module-image-generation`, a sibling of the claude-core checkout (new git repo, public later as `aiemployeecli/claude-module-image-generation`). Work on branch `build`, never push.
 - No real company or person names anywhere in the repo (code, tests, docs, commit messages). Use stand-ins like `Acme`, `Ava`.
 - Module name `image-generation`, version `0.1.0`, `coreApi` `^1.0.0`. Secret `OPENROUTER_API_KEY`. **No `egress` entries** (empty array). Actions `image-generation.generate`, `image-generation.list_models`, both `jobTypes: ['task', 'event']`. No events, no approval types.
 - DB tables via `ctx.db.table(...)` (core prefixes `mod_image__generation_`); one statement per call, no comments or PRAGMA.

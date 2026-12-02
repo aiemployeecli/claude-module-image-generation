@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { setup } from '../src/index.js';
-import { FakeOpenRouter, makeCtx } from './helpers.js';
+import { FakeOpenRouter, KEY, makeCtx } from './helpers.js';
 
 let fake: FakeOpenRouter;
 let t: number;
@@ -13,8 +13,11 @@ const mk = (config: Record<string, unknown>, secrets?: Record<string, string>) =
 beforeEach(() => {
   fake = new FakeOpenRouter();
   fake.models = [{ id: 'g/img' }];
+  fake.prices['g/img'] = [{ billable: 'output_image', unit: 'image', cost_usd: 0.04 }];
   t = Date.UTC(2026, 11, 2, 12);
 });
+const keyCalls = () => fake.calls.filter((c) => c.url.endsWith('/key')).length;
+const nextProbe = () => { t += 6 * 60_000; };
 
 describe('health', () => {
   it('registers a health check', () => {
@@ -39,6 +42,67 @@ describe('health', () => {
     fake = new FakeOpenRouter();
     fake.replies = [{ status: 200, body: {} }, { status: 500, body: {} }];
     expect(await mk({ model: 'g/img' }).rt.health()).toBeNull();
+  });
+
+  it('reports image generation turned off when daily_limit_usd is 0, without probing', async () => {
+    expect(await mk({ model: 'g/img', daily_limit_usd: 0 }).rt.health()).toBe('image generation is turned off (daily_limit_usd is 0)');
+    expect(fake.calls).toHaveLength(0);
+  });
+
+  it('reports OpenRouter unreachable after two consecutive failed probes (5xx)', async () => {
+    const { rt } = mk({ model: 'g/img' });
+    fake.replies = [{ status: 503, body: {} }];
+    expect(await rt.health()).toBeNull(); // one failure alone is a blip
+    nextProbe();
+    fake.replies = [{ status: 503, body: {} }];
+    expect(await rt.health()).toBe('OpenRouter is unreachable (HTTP 503)');
+    nextProbe();
+    expect(await rt.health()).toBeNull(); // recovered
+    nextProbe();
+    fake.replies = [{ status: 503, body: {} }];
+    expect(await rt.health()).toBeNull(); // the streak restarted
+  });
+
+  it('reports OpenRouter unreachable on network errors, redacted', async () => {
+    const ctx = makeCtx({ config: { model: 'g/img' } });
+    const failing = (async () => { throw new TypeError(`fetch failed for ${KEY}`); }) as unknown as typeof fetch;
+    const rt = setup(ctx, { fetch: failing, now: () => t, sleep: async () => {} });
+    expect(await rt.health()).toBeNull();
+    nextProbe();
+    const msg = await rt.health();
+    expect(msg).toBe('OpenRouter is unreachable (fetch failed for [redacted])');
+  });
+
+  it('reports the model listing unavailable (distinct from not offered) when the key check passed', async () => {
+    const { rt } = mk({ model: 'g/img' });
+    fake.replies = [{ status: 200, body: {} }, { status: 500, body: {} }];
+    expect(await rt.health()).toBeNull();
+    nextProbe();
+    fake.replies = [{ status: 200, body: {} }, { status: 500, body: {} }];
+    expect(await rt.health()).toBe('OpenRouter image model listing unavailable (HTTP 500)');
+  });
+
+  it('probes with a retry-free client', async () => {
+    const { rt } = mk({ model: 'g/img' });
+    fake.replies = [{ status: 429, body: {}, headers: { 'Retry-After': '1' } }];
+    await rt.health();
+    expect(keyCalls()).toBe(1);
+  });
+
+  it('reports permitted models with no price from any source', async () => {
+    fake.models = [{ id: 'g/img' }, { id: 'g/tok' }, { id: 'g/conf' }, { id: 'g/last' }];
+    const tok = [{ billable: 'output_image', unit: 'token', cost_usd: 0.00003 }];
+    fake.prices['g/tok'] = tok;
+    fake.prices['g/conf'] = tok;
+    fake.prices['g/last'] = tok;
+    const { ctx, rt } = mk({
+      model: 'g/img', allowed_models: ['g/tok', 'g/conf', 'g/last'],
+      price_estimates_usd: [{ model: 'g/conf', usd_per_image: 0.05 }],
+    });
+    ctx.db.run(`INSERT INTO ${ctx.db.table('ledger')} (at, job_id, model, images, cost_usd, estimated) VALUES (?, 'j', 'g/last', 1, 0.03, 0)`, [t - 86_400_000 * 3]);
+    expect(await rt.health()).toBe(
+      'no price known for g/tok: generate will refuse until you set config image-generation price_estimates_usd [{"model":"g/tok","usd_per_image":<USD>}] (keep any estimates already set)',
+    );
   });
 
   it('reports a reached daily limit', async () => {

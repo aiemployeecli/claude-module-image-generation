@@ -5,6 +5,33 @@ import { permittedModels, type Config } from './config.js';
 import type { Ledger } from './ledger.js';
 import { cleanOldOutputs, saveImages } from './output.js';
 import type { Pricing } from './pricing.js';
+
+export type PriceSource = 'openrouter' | 'last_cost' | 'config';
+export interface PriceEstimate { usd: number; source: PriceSource }
+
+/**
+ * The per-image price used to check the daily limit: OpenRouter's per-image price, else the last real
+ * cost seen for the model, else the configured estimate (for models OpenRouter prices per token).
+ */
+export async function estimatePerImage(
+  d: { pricing: Pricing; ledger: Ledger; config: Config },
+  model: string,
+  resolution?: string,
+): Promise<PriceEstimate | null> {
+  const listed = await d.pricing.perImage(model, resolution);
+  if (listed !== null) return { usd: listed, source: 'openrouter' };
+  const last = d.ledger.lastPerImage(model);
+  if (last !== null) return { usd: last, source: 'last_cost' };
+  const conf = d.config.priceEstimates.get(model);
+  if (conf !== undefined) return { usd: conf, source: 'config' };
+  return null;
+}
+
+/** The exact config command that adds an estimate for `model`, keeping the estimates already set. */
+export function setEstimateCommand(config: Config, model: string): string {
+  const keep = [...config.priceEstimates].filter(([m]) => m !== model).map(([m, usd]) => JSON.stringify({ model: m, usd_per_image: usd }));
+  return `config image-generation price_estimates_usd [${[...keep, `{"model":${JSON.stringify(model)},"usd_per_image":<USD per image>}`].join(',')}]`;
+}
 import type { ActionDef, ModuleLog } from './sdk.js';
 
 const JOB_TYPES: ActionDef['jobTypes'] = ['task', 'event'];
@@ -43,6 +70,8 @@ const PLAIN_TYPE = /^image\/(png|jpeg|webp)$/;
 export function buildActions(z: typeof Z, deps: ActionDeps): ActionDef[] {
   const { config, client, ledger, pricing, tmpDir, now, log } = deps;
   const hasKey = deps.hasKey;
+  /** Estimated cost of paid calls in flight in this process, counted against the limit until they settle. */
+  let reserved = 0;
 
   const generate: ActionDef<GenerateInput> = {
     name: 'image-generation.generate',
@@ -79,12 +108,18 @@ export function buildActions(z: typeof Z, deps: ActionDeps): ActionDef[] {
 
       await cleanOldOutputs(tmpDir, DAY_MS, now());
 
-      const estimate = (await pricing.perImage(model, input.resolution)) ?? ledger.lastPerImage(model);
-      if (estimate === null) throw new Error(`no per-image price is known for ${model}, so the daily limit can't be checked; generation is refused`);
-      const spent = ledger.spentToday();
-      if (round6(spent + estimate * n) > round6(config.dailyLimitUsd)) {
+      const est = await estimatePerImage({ pricing, ledger, config }, model, input.resolution);
+      if (est === null) {
         throw new Error(
-          `daily limit would be exceeded: ${usd(spent)} spent today, limit ${usd(config.dailyLimitUsd)}, ` +
+          `no price is known for ${client.redact(model)} (OpenRouter lists no per-image price and there is no earlier cost or configured estimate), ` +
+            `so the daily limit can't be checked; generation is refused. Ask your team to set an estimate: ${client.redact(setEstimateCommand(config, model))}`,
+        );
+      }
+      const estimate = est.usd;
+      const spent = ledger.spentToday();
+      if (round6(spent + reserved + estimate * n) > round6(config.dailyLimitUsd)) {
+        throw new Error(
+          `daily limit would be exceeded: ${usd(spent)} spent today${reserved > 0 ? ` (plus ${usd(reserved)} in calls still running)` : ''}, limit ${usd(config.dailyLimitUsd)}, ` +
             `this request is estimated at ${usd(estimate * n)}; the limit resets at 00:00 UTC`,
         );
       }
@@ -102,11 +137,21 @@ export function buildActions(z: typeof Z, deps: ActionDeps): ActionDef[] {
         ...(config.allowDataCollection ? {} : { provider: { data_collection: 'deny' } }),
       };
 
+      const hold = estimate * n;
+      reserved += hold; // synchronously after the check, so concurrent calls see each other
       let result;
       try {
+        if (!ctx.isLive()) throw new Error('this job is no longer live, so no image was generated and nothing was charged');
         result = await client.generate(body);
       } catch (e) {
         const msg = client.redact(e instanceof Error ? e.message : String(e));
+        if (e instanceof OpenRouterError && e.maybeBilled) {
+          // The request reached OpenRouter but its answer couldn't be read: assume it was billed.
+          ledger.record({ jobId: ctx.job.id, model, images: 0, costUsd: hold, estimated: true });
+          throw new Error(
+            client.redact(`${msg}. OpenRouter may have billed this request, so an estimated cost of ${usd(hold)} was counted against today's limit.`),
+          );
+        }
         if (
           e instanceof OpenRouterError && e.status >= 400 && e.status < 500 && !config.allowDataCollection &&
           /no (allowed |qualifying |available )?(provider|endpoint)|data[ _-]?(policy|collection)/i.test(msg)
@@ -114,6 +159,8 @@ export function buildActions(z: typeof Z, deps: ActionDeps): ActionDef[] {
           throw new Error(`${msg}; no provider qualifies while data collection is denied: set config image-generation allow_data_collection true or choose another model`);
         }
         throw new Error(msg);
+      } finally {
+        reserved = Math.max(0, reserved - hold);
       }
       if (result.data.length === 0) {
         if (result.cost !== null && result.cost > 0) {
@@ -158,7 +205,8 @@ export function buildActions(z: typeof Z, deps: ActionDeps): ActionDef[] {
   const listModels: ActionDef<Record<string, never>> = {
     name: 'image-generation.list_models',
     description:
-      'List the image models you may use (the default first) with what each supports and its price per image, plus today\'s spend and the daily limit. ' +
+      'List the image models you may use (the default first) with what each supports and its price per image (price_per_image_usd_max is an upper bound; ' +
+      'prices, when present, gives the price per resolution variant), plus today\'s spend and the daily limit. ' +
       'Also returns prompt_guide: where the team keeps prompt-writing guidance, if any.',
     input: z.object({}),
     jobTypes: JOB_TYPES,
@@ -173,12 +221,16 @@ export function buildActions(z: typeof Z, deps: ActionDeps): ActionDef[] {
       const models = [];
       for (const id of permittedModels(config)) {
         const info = listing?.find((m) => m.id === id);
-        const price = (await pricing.perImage(id)) ?? ledger.lastPerImage(id);
+        const est = await estimatePerImage({ pricing, ledger, config }, id);
+        const variants = est?.source === 'openrouter' ? await pricing.variants(id) : [];
         models.push({
           id,
           default: id === config.model,
           ...(info ? { supported_parameters: info.supported_parameters } : {}),
-          price_per_image_usd: price,
+          // An upper bound: the highest listed price across resolutions (or the last cost / configured estimate).
+          price_per_image_usd_max: est?.usd ?? null,
+          price_source: est?.source ?? null,
+          ...(variants.length > 0 ? { prices: variants } : {}),
         });
       }
       return {

@@ -1,4 +1,4 @@
-import { mkdtemp, readdir, readFile, rm, stat, utimes, mkdir } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, stat, symlink, utimes, mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -89,6 +89,35 @@ describe('cleanOldOutputs', () => {
     const n = await cleanOldOutputs(tmp, 24 * 3600_000);
     expect(n).toBe(1);
     expect((await readdir(tmp)).sort()).toEqual(['image-generation-fresh', 'unrelated']);
+  });
+
+  it('skips a symlink named like an output folder, and its target', async () => {
+    const old = new Date(Date.now() - 48 * 3600_000);
+    const target = join(tmp, 'agent-owned');
+    await mkdir(target);
+    await utimes(target, old, old);
+    await symlink(target, join(tmp, 'image-generation-x'));
+    expect(await cleanOldOutputs(tmp, 24 * 3600_000)).toBe(0);
+    expect((await readdir(tmp)).sort()).toEqual(['agent-owned', 'image-generation-x']);
+  });
+
+  it('skips a folder owned by another uid', async () => {
+    const old = new Date(Date.now() - 48 * 3600_000);
+    await mkdir(join(tmp, 'image-generation-other'));
+    await utimes(join(tmp, 'image-generation-other'), old, old);
+    const mine = (await stat(tmp)).uid;
+    expect(await cleanOldOutputs(tmp, 24 * 3600_000, Date.now(), { uid: mine + 1 })).toBe(0);
+    expect(await readdir(tmp)).toEqual(['image-generation-other']);
+    expect(await cleanOldOutputs(tmp, 24 * 3600_000, Date.now(), { uid: mine })).toBe(1);
+  });
+
+  it('without a uid, removes only folders this process created', async () => {
+    const old = new Date(Date.now() - 48 * 3600_000);
+    const { dir } = await saveImages([{ b64_json: b64(PNG) }], { tmpDir: tmp });
+    await mkdir(join(tmp, 'image-generation-foreign'));
+    for (const d of [dir, join(tmp, 'image-generation-foreign')]) await utimes(d, old, old);
+    expect(await cleanOldOutputs(tmp, 24 * 3600_000, Date.now(), { uid: null })).toBe(1);
+    expect(await readdir(tmp)).toEqual(['image-generation-foreign']);
   });
 
   it('returns 0 when the directory is missing', async () => {

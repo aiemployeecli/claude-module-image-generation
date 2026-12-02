@@ -6,6 +6,12 @@ const REQUEST_TIMEOUT_MS = 120_000;
 const IN_FLIGHT = 'openrouter_in_flight_budget';
 
 export class OpenRouterError extends Error {
+  /**
+   * True when OpenRouter may have billed the request even though no usable response came back:
+   * a 2xx whose body couldn't be read or parsed, or a timeout/abort after the request was sent.
+   */
+  maybeBilled = false;
+
   constructor(message: string, public status: number, public code?: string, public limitSource?: string) {
     super(message);
     this.name = 'OpenRouterError';
@@ -22,6 +28,8 @@ export interface ClientOpts {
   fetch?: typeof fetch;
   sleep?: (ms: number) => Promise<void>;
   timeoutMs?: number;
+  /** Retries for 429 and in-flight-budget 402 (default 2). */
+  maxRetries?: number;
 }
 
 const errText = (e: unknown): string => (e instanceof Error ? e.message : String(e));
@@ -43,9 +51,11 @@ export class OpenRouterClient {
   private readonly fetchFn: typeof fetch;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly timeoutMs: number;
+  private readonly maxRetries: number;
 
   constructor(o: ClientOpts) {
     this.key = o.key;
+    this.maxRetries = o.maxRetries ?? MAX_RETRIES;
     this.fetchFn = o.fetch ?? globalThis.fetch;
     this.sleep = o.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
     this.timeoutMs = o.timeoutMs ?? REQUEST_TIMEOUT_MS;
@@ -58,10 +68,16 @@ export class OpenRouterClient {
 
   private async request(method: 'GET' | 'POST', path: string, body?: unknown): Promise<any> {
     for (let attempt = 0; ; attempt++) {
-      const fail = (err: unknown): never => {
+      // afterSend: a response arrived (2xx body unreadable) — OpenRouter may have billed it.
+      const fail = (err: unknown, afterSend: boolean): never => {
         const name = (err as { name?: unknown } | null)?.name;
-        const why = name === 'TimeoutError' || name === 'AbortError' ? `timed out after ${this.timeoutMs}ms` : errText(err);
-        throw new OpenRouterError(this.redact(`openrouter ${method} ${path}: ${why}`), 0);
+        const timedOut = name === 'TimeoutError' || name === 'AbortError';
+        const why = timedOut ? `timed out after ${this.timeoutMs}ms` : errText(err);
+        const e = new OpenRouterError(this.redact(`openrouter ${method} ${path}: ${why}${afterSend && !timedOut ? ' (unreadable response body)' : ''}`), 0);
+        // A timeout/abort means the request was (or may have been) sent and is still running upstream;
+        // a plain network error before any response (refused, DNS, reset on connect) was not billed.
+        e.maybeBilled = afterSend || timedOut;
+        throw e;
       };
       let res: Response;
       try {
@@ -72,9 +88,9 @@ export class OpenRouterClient {
           signal: AbortSignal.timeout(this.timeoutMs), // also bounds reading the body
         });
       } catch (err) {
-        return fail(err);
+        return fail(err, false);
       }
-      if (res.ok) return res.json().catch(fail);
+      if (res.ok) return res.json().catch((err: unknown) => fail(err, true));
 
       let code: string | undefined;
       let message = '';
@@ -90,7 +106,7 @@ export class OpenRouterClient {
       } catch { /* body not JSON, or reading it timed out */ }
 
       const retryable = res.status === 429 || (res.status === 402 && limitSource === IN_FLIGHT);
-      if (retryable && attempt < MAX_RETRIES) {
+      if (retryable && attempt < this.maxRetries) {
         await this.sleep(retryDelayMs(res.headers.get('Retry-After')));
         continue;
       }
@@ -112,7 +128,8 @@ export class OpenRouterClient {
         }))
       : [];
     const cost = j?.usage?.cost;
-    return { data, cost: typeof cost === 'number' && Number.isFinite(cost) ? cost : null };
+    // A negative or non-finite cost is not trustworthy: treat it as missing so the estimate is recorded.
+    return { data, cost: typeof cost === 'number' && Number.isFinite(cost) && cost >= 0 ? cost : null };
   }
 
   async listModels(): Promise<ModelInfo[]> {

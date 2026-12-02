@@ -63,6 +63,8 @@ export class FakeOpenRouter {
   prices: Record<string, unknown[]> = {};
   generateBody: unknown = { created: 1, data: [{ b64_json: 'AAAA', media_type: 'image/png' }], usage: { cost: 0.04 } };
   replies: FakeReply[] = [];
+  /** When set, answers POST /images instead of generateBody (after queued replies). */
+  onImages?: (init?: RequestInit) => Promise<Response> | Response;
 
   fetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const url = String(input);
@@ -73,7 +75,7 @@ export class FakeOpenRouter {
     const next = this.replies.shift();
     if (next) return reply(next);
     const path = url.replace('https://openrouter.ai/api/v1', '');
-    if (path === '/images') return reply({ status: 200, body: this.generateBody });
+    if (path === '/images') return this.onImages ? this.onImages(init) : reply({ status: 200, body: this.generateBody });
     if (path === '/images/models') return reply({ status: 200, body: { data: this.models } });
     if (path === '/key') return reply({ status: 200, body: { data: { label: 'k' } } });
     const m = /^\/images\/models\/(.+)\/endpoints$/.exec(path);

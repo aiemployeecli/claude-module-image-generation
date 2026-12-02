@@ -3,7 +3,7 @@ import { parseConfig, permittedModels } from '../src/config.js';
 
 describe('parseConfig', () => {
   it('has defaults', () => {
-    expect(parseConfig({})).toEqual({ model: null, allowedModels: [], dailyLimitUsd: 5, maxImagesPerCall: 2, promptGuide: '', allowDataCollection: false });
+    expect(parseConfig({})).toEqual({ model: null, allowedModels: [], dailyLimitUsd: 5, maxImagesPerCall: 2, promptGuide: '', allowDataCollection: false, priceEstimates: new Map() });
   });
 
   it('trims and dedupes models', () => {
@@ -49,6 +49,24 @@ describe('parseConfig', () => {
     expect(c.promptGuide).toBe('flat vector style');
     expect(c.allowDataCollection).toBe(true);
     expect(parseConfig({ allow_data_collection: 'yes' }).allowDataCollection).toBe(false);
+  });
+});
+
+describe('price_estimates_usd', () => {
+  it('reads { model, usd_per_image } entries, trimming ids and skipping invalid ones', () => {
+    const c = parseConfig({ price_estimates_usd: [
+      { model: ' google/gemini-3.1-flash-image ', usd_per_image: 0.04 },
+      { model: 'openai/gpt-image-2', usd_per_image: 0.17 },
+      { model: 'x/zero', usd_per_image: 0 },
+      { model: 'x/neg', usd_per_image: -1 },
+      { model: '', usd_per_image: 1 },
+      { model: 'x/str', usd_per_image: '0.1' },
+      null, 'x',
+    ] });
+    expect([...c.priceEstimates]).toEqual([['google/gemini-3.1-flash-image', 0.04], ['openai/gpt-image-2', 0.17]]);
+  });
+  it('ignores a non-array value', () => {
+    expect(parseConfig({ price_estimates_usd: { 'a/b': 1 } }).priceEstimates.size).toBe(0);
   });
 });
 

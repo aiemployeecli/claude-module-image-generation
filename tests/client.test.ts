@@ -79,6 +79,55 @@ describe('OpenRouterClient', () => {
     expect(err.message).toMatch(/timed out/);
   });
 
+  it('marks a timeout as maybe billed (the request was sent)', async () => {
+    const hang = ((_u: unknown, init?: RequestInit) =>
+      new Promise((_res, rej) => init?.signal?.addEventListener('abort', () => rej(init.signal!.reason)))) as unknown as typeof fetch;
+    const client = new OpenRouterClient({ key: KEY, fetch: hang, timeoutMs: 50, sleep: async () => {} });
+    const err = await client.generate({}).catch((e) => e);
+    expect(err.maybeBilled).toBe(true);
+  });
+
+  it('marks a 2xx with an unparseable body as maybe billed', async () => {
+    const client = new OpenRouterClient({ key: KEY, fetch: (async () => new Response('{"data":[', { status: 200 })) as unknown as typeof fetch });
+    const err = await client.generate({}).catch((e) => e);
+    expect(err).toBeInstanceOf(OpenRouterError);
+    expect(err.status).toBe(0);
+    expect(err.maybeBilled).toBe(true);
+    expect(err.message).toMatch(/unreadable response body/);
+  });
+
+  it('marks a 2xx whose body read times out as maybe billed', async () => {
+    const f = (async (_u: unknown, init?: RequestInit) => new Response(new ReadableStream({
+      start(c) { init?.signal?.addEventListener('abort', () => c.error(init.signal!.reason)); },
+    }), { status: 200 })) as unknown as typeof fetch;
+    const err = await new OpenRouterClient({ key: KEY, fetch: f, timeoutMs: 50 }).generate({}).catch((e) => e);
+    expect(err.message).toMatch(/timed out/);
+    expect(err.maybeBilled).toBe(true);
+  });
+
+  it('a network error before any response, or an HTTP error, is not maybe billed', async () => {
+    const f = (async () => { throw new TypeError('fetch failed'); }) as unknown as typeof fetch;
+    const err = await new OpenRouterClient({ key: KEY, fetch: f }).generate({}).catch((e) => e);
+    expect(err.maybeBilled).toBe(false);
+    const { fake, client } = setup();
+    fake.replies = [{ status: 502, body: errBody(502, 'bad gateway') }];
+    expect((await client.generate({}).catch((e) => e)).maybeBilled).toBe(false);
+  });
+
+  it('a negative usage.cost is null', async () => {
+    const { fake, client } = setup();
+    fake.generateBody = { data: [], usage: { cost: -0.01 } };
+    expect((await client.generate({})).cost).toBeNull();
+  });
+
+  it('maxRetries 0 disables retries', async () => {
+    const fake = new FakeOpenRouter();
+    const client = new OpenRouterClient({ key: KEY, fetch: fake.fetch as typeof fetch, maxRetries: 0, sleep: async () => {} });
+    fake.replies = [{ status: 429, body: errBody(429, 'slow') }];
+    expect((await client.keyInfo().catch((e) => e)).status).toBe(429);
+    expect(fake.calls).toHaveLength(1);
+  });
+
   it('redacts the key from errors', async () => {
     const { fake, client } = setup();
     fake.replies = [{ status: 401, body: errBody(401, `bad key ${KEY} given`) }];

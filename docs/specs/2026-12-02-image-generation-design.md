@@ -108,12 +108,14 @@ Config (set with `config image-generation <key> <json>`):
 | `max_images_per_call` | `2` | Upper bound for `n` (1-4) |
 | `prompt_guide` | `""` | Where the team's prompt guidance lives, e.g. `Acme/claude-plugins:plugins/marketing/skills/image-generation`. Shown to her as-is; empty means use the built-in checklist only |
 | `allow_data_collection` | `false` | When false, requests ask OpenRouter to use only providers that don't collect data. If no provider qualifies, the error says to change this or pick another model |
+| `price_estimates_usd` | `[]` | Per-image USD estimates, as `[{"model": "<id>", "usd_per_image": <n>}]`, for models OpenRouter prices per token only (e.g. Gemini and GPT image models). An array because core's config schema has no map type |
 
-**Spending ledger:** a `mod_image__generation_ledger` table (`at`, `job_id`, `model`, `images`, `cost_usd`, `estimated`). The day's spend is the sum for the current UTC day. A failed generation (OpenRouter 502) isn't billed and isn't recorded. The background lane runs one job at a time, so the check-then-record can't race.
+**Spending ledger:** a `mod_image__generation_ledger` table (`at`, `job_id`, `model`, `images`, `cost_usd`, `estimated`). The day's spend is the sum for the current UTC day. A failed generation (OpenRouter 502) isn't billed and isn't recorded. Calls in flight reserve their estimate in memory, so concurrent calls can't both pass the check.
 
 **When the cost is unknown** (*builder-check call*), so the daily limit can never fail silently:
-- Before calling, the module needs a per-image price for the model, from `GET /api/v1/images/models/{id}/endpoints` (`pricing` entries with `unit: "image"` and `billable: "output_image"`; the highest listed price for the requested resolution, or across variants if unsure). If it can't find one (endpoint missing, pricing per megapixel or token only), it refuses with a message naming the model, unless `usage.cost` came back on an earlier call for that model, in which case the last seen per-image cost is used as the estimate.
-- The check is `spent_today + estimate × n <= daily_limit_usd`.
+- Before calling, the module needs a per-image price for the model, from `GET /api/v1/images/models/{id}/endpoints` (`pricing` entries with `unit: "image"` and `billable: "output_image"`; the highest listed price for the requested resolution, or across variants if unsure). If it can't find one (endpoint missing, pricing per megapixel or token only), the estimate falls back to the last real per-image cost seen for that model (`usage.cost` from an earlier call), then to the model's entry in `price_estimates_usd`; with none of the three it refuses with a message naming the model and the exact config command to set an estimate. The health check names permitted models with no price from any source.
+- The check is `spent_today + reserved + estimate × n <= daily_limit_usd`, where `reserved` is the estimate of this process's paid calls still in flight.
+- If OpenRouter may have billed a call whose answer couldn't be read (a 2xx with an unreadable body, or a timeout after the request was sent), `estimate × n` is recorded as `estimated` with no images.
 - After the call, `usage.cost` is recorded when present; otherwise the estimate, marked `estimated`.
 - If `GET /api/v1/images/models` itself is unavailable, `list_models` returns the configured models without capabilities, and the health check reports the listing as unavailable rather than calling models unknown.
 

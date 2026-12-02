@@ -9,6 +9,8 @@ export type OutFormat = 'png' | 'jpeg' | 'webp';
 export interface SavedImage { path: string; media_type: string; bytes: number }
 
 const PREFIX = 'image-generation-';
+/** Folders this process created, so cleanup still works where uids aren't available. */
+const created = new Set<string>();
 const EXT: Record<OutFormat, string> = { png: 'png', jpeg: 'jpg', webp: 'webp' };
 
 export function sniff(buf: Buffer): OutFormat | null {
@@ -72,6 +74,7 @@ export async function saveImages(
       await chmod(path, 0o644);
       files.push({ path, media_type: `image/${fmt}`, bytes: buf.length });
     }
+    created.add(dir);
     return { dir, files };
   } catch (e) {
     await rm(dir, { recursive: true, force: true });
@@ -79,8 +82,18 @@ export async function saveImages(
   }
 }
 
-/** Remove image-generation-* folders whose mtime is older than maxAgeMs. Returns how many were removed. */
-export async function cleanOldOutputs(tmpDir: string, maxAgeMs: number, now: number = Date.now()): Promise<number> {
+/**
+ * Remove image-generation-* folders whose mtime is older than maxAgeMs. Returns how many were removed.
+ * Only real directories (not symlinks) owned by this process's uid are touched; where no uid is
+ * available, only folders this process created. In a sticky /tmp no other user can swap an entry we own.
+ */
+export async function cleanOldOutputs(
+  tmpDir: string,
+  maxAgeMs: number,
+  now: number = Date.now(),
+  o: { uid?: number | null } = {},
+): Promise<number> {
+  const uid = o.uid !== undefined ? o.uid : (process.getuid?.() ?? null);
   let names: string[];
   try { names = await readdir(tmpDir); } catch { return 0; }
   let removed = 0;
@@ -89,8 +102,11 @@ export async function cleanOldOutputs(tmpDir: string, maxAgeMs: number, now: num
     const p = join(tmpDir, n);
     try {
       const st = await lstat(p);
-      if (!st.isDirectory() || now - st.mtimeMs <= maxAgeMs) continue;
+      if (!st.isDirectory() || st.isSymbolicLink()) continue;
+      if (uid !== null ? st.uid !== uid : !created.has(p)) continue;
+      if (now - st.mtimeMs <= maxAgeMs) continue;
       await rm(p, { recursive: true, force: true });
+      created.delete(p);
       removed++;
     } catch { /* ignore */ }
   }

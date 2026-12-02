@@ -1,32 +1,49 @@
 // Per-image output price lookup with a 1-hour per-model cache.
-import type { OpenRouterClient } from './client.js';
+import type { OpenRouterClient, PriceEntry } from './client.js';
 
 const TTL_MS = 3_600_000;
 
+export interface VariantPrice { variant: string; usd: number }
+
 export class Pricing {
-  private readonly cache = new Map<string, { at: number; value: Awaited<ReturnType<OpenRouterClient['endpointPrices']>> | null }>();
+  private readonly cache = new Map<string, { at: number; value: PriceEntry[] }>();
 
   constructor(
     private readonly client: Pick<OpenRouterClient, 'endpointPrices'>,
     private readonly now: () => number = Date.now,
   ) {}
 
-  /** Highest per-image output price (preferring the resolution's variant when present), or null. */
-  async perImage(model: string, resolution?: string): Promise<number | null> {
+  /** The model's per-image output price entries, or null when the lookup fails (failures are not cached). */
+  private async imageEntries(model: string): Promise<PriceEntry[] | null> {
     let hit = this.cache.get(model);
     if (!hit || this.now() - hit.at >= TTL_MS) {
       try {
         hit = { at: this.now(), value: await this.client.endpointPrices(model) };
         this.cache.set(model, hit);
       } catch {
-        return null; // failures are not cached
+        return null;
       }
     }
-    const imgs = (hit.value ?? []).filter((p) => p.unit === 'image' && p.billable === 'output_image');
-    if (imgs.length === 0) return null;
+    return hit.value.filter((p) => p.unit === 'image' && p.billable === 'output_image');
+  }
+
+  /** Highest per-image output price (preferring the resolution's variant when present), or null. */
+  async perImage(model: string, resolution?: string): Promise<number | null> {
+    const imgs = await this.imageEntries(model);
+    if (!imgs || imgs.length === 0) return null;
     const want = resolution?.toLowerCase();
     const matching = want ? imgs.filter((p) => p.variant?.toLowerCase() === want) : [];
     const pool = matching.length > 0 ? matching : imgs;
     return Math.max(...pool.map((p) => p.cost_usd));
+  }
+
+  /** Per-variant per-image prices (highest per variant), empty when OpenRouter lists no variants. */
+  async variants(model: string): Promise<VariantPrice[]> {
+    const best = new Map<string, number>();
+    for (const p of (await this.imageEntries(model)) ?? []) {
+      if (p.variant === undefined) continue;
+      best.set(p.variant, Math.max(best.get(p.variant) ?? 0, p.cost_usd));
+    }
+    return [...best].map(([variant, usd]) => ({ variant, usd }));
   }
 }
