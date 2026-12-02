@@ -1,0 +1,31 @@
+{
+  "name": "image-generation",
+  "version": "0.1.0",
+  "coreApi": "^1.0.0",
+  "secrets": [
+    {
+      "name": "OPENROUTER_API_KEY",
+      "description": "OpenRouter API key used to generate images; spending is capped by this module's daily limit and by the key's own credit limit"
+    }
+  ],
+  "egress": [],
+  "events": [],
+  "actions": [
+    "image-generation.generate",
+    "image-generation.list_models"
+  ],
+  "approvalTypes": [],
+  "claudeMd": "## Image generation (image-generation module)\n\nPlaceholder: final guidance lands with the actions.\n",
+  "permissions": {},
+  "config": {
+    "type": "object",
+    "properties": {
+      "model": { "type": "string" },
+      "allowed_models": { "type": "array", "items": { "type": "string" } },
+      "daily_limit_usd": { "type": "number" },
+      "max_images_per_call": { "type": "integer" },
+      "prompt_guide": { "type": "string" },
+      "allow_data_collection": { "type": "boolean" }
+    }
+  }
+}
